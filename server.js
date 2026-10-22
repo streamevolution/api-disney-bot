@@ -25,7 +25,10 @@ const db = admin.firestore();
 
 const app = express();
 app.use(cors());
-app.use(express.json());
+// Aumentamos el límite a 50MB para permitir que pasen imágenes en Base64
+app.use(express.json({ limit: '50mb' }));
+app.use(express.urlencoded({ limit: '50mb', extended: true }));
+
 
 // ==========================================
 // SISTEMA DE CONEXIÓN PERSISTENTE (EVITA EL POZO DE BREA DE GOOGLE)
