@@ -25,9 +25,10 @@ const db = admin.firestore();
 
 const app = express();
 app.use(cors());
-// Aumentamos el límite a 50MB para permitir que pasen imágenes en Base64
-app.use(express.json({ limit: '50mb' }));
-app.use(express.urlencoded({ limit: '50mb', extended: true }));
+// Regresamos el límite a 2MB. Ahorrarás muchísima RAM porque las fotos ahora se procesan por URL vía ImgBB.
+app.use(express.json({ limit: '2mb' }));
+app.use(express.urlencoded({ limit: '2mb', extended: true }));
+
 
 
 // ==========================================
