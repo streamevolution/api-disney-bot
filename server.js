@@ -1119,21 +1119,55 @@ app.post('/procesar-compra', async (req, res) => {
             let precioFinalServidor = precioRealDB;
             let userData = userDoc.data();
 
-            // Verificamos VIP real directamente en la base de datos
-            if (userData.membresiaActiva && (userData.membresiaVence === 'permanente' || Date.now() < userData.membresiaVence)) {
+                                  // Verificamos TODAS las membresías VIP activas y vigentes del usuario
+            let membresiasUsuario = Array.isArray(userData.membresiasActivas) ? JSON.parse(JSON.stringify(userData.membresiasActivas)) : [];
+            // Compatibilidad automática si el usuario tenía el formato viejo de 1 sola membresía
+            if (membresiasUsuario.length === 0 && userData.membresiaActiva && (userData.membresiaVence === 'permanente' || Date.now() < userData.membresiaVence)) {
+                membresiasUsuario.push({
+                    id: userData.membresiaId || null,
+                    nombre: userData.membresiaNombre || 'VIP',
+                    vence: userData.membresiaVence,
+                    usosGratis: userData.usosGratisVIP || {}
+                });
+            }
+
+            let membresiaUsadaGratisIdx = -1;
+            const ahoraMs = Date.now();
+            const vigentes = membresiasUsuario.map((m, idx) => ({ m, idx })).filter(x => x.m.vence === 'permanente' || ahoraMs < x.m.vence);
+
+            if (vigentes.length > 0) {
                 const configVIP = await transaction.get(db.collection('configuracion').doc('membresias_vip'));
                 if (configVIP.exists && configVIP.data().lista && configVIP.data().lista.length > 0) {
-                    let vipParams = configVIP.data().lista[0];
-                    if (esGratisVIP && vipParams.docsGratis) {
-                        let regalo = vipParams.docsGratis.find(g => g.id === servicioId);
-                        let usosActuales = userData.usosGratisVIP ? (userData.usosGratisVIP[servicioId] || 0) : 0;
-                        if (regalo && usosActuales < regalo.cantidad) {
-                            precioFinalServidor = 0;
+                    const listaVIP = configVIP.data().lista;
+
+                    // 1. Si pide gratis, buscamos en TODAS sus membresías vigentes cuál tiene usos disponibles para este servicio
+                    if (esGratisVIP) {
+                        for (const item of vigentes) {
+                            let vipParams = item.m.id ? listaVIP.find(m => m.id === item.m.id) : null;
+                            if (!vipParams) vipParams = listaVIP[0];
+                            if (vipParams && vipParams.docsGratis) {
+                                let regalo = vipParams.docsGratis.find(g => g.id === servicioId);
+                                let usosActuales = (item.m.usosGratis && item.m.usosGratis[servicioId]) ? item.m.usosGratis[servicioId] : 0;
+                                if (regalo && usosActuales < regalo.cantidad) {
+                                    precioFinalServidor = 0;
+                                    membresiaUsadaGratisIdx = item.idx;
+                                    break;
+                                }
+                            }
                         }
-                    } else if (vipParams.preciosVip) {
-                        let desc = vipParams.preciosVip.find(p => p.id === servicioId);
-                        if (desc && desc.precioVip < precioFinalServidor) {
-                            precioFinalServidor = desc.precioVip;
+                    }
+
+                    // 2. Si no aplicó gratis, buscamos el precio VIP más bajo entre TODAS sus membresías vigentes
+                    if (precioFinalServidor > 0) {
+                        for (const item of vigentes) {
+                            let vipParams = item.m.id ? listaVIP.find(m => m.id === item.m.id) : null;
+                            if (!vipParams) vipParams = listaVIP[0];
+                            if (vipParams && vipParams.preciosVip) {
+                                let desc = vipParams.preciosVip.find(p => p.id === servicioId);
+                                if (desc && desc.precioVip < precioFinalServidor) {
+                                    precioFinalServidor = desc.precioVip;
+                                }
+                            }
                         }
                     }
                 }
@@ -1159,12 +1193,16 @@ app.post('/procesar-compra', async (req, res) => {
             }
 
             let updateData = { saldo: saldoActual - precioFinalServidor };
-            if (precioFinalServidor === 0 && esGratisVIP) {
-                let usos = userData.usosGratisVIP || {};
-                usos[servicioId] = (usos[servicioId] || 0) + 1;
-                updateData.usosGratisVIP = usos;
+            if (precioFinalServidor === 0 && esGratisVIP && membresiaUsadaGratisIdx !== -1) {
+                if (!membresiasUsuario[membresiaUsadaGratisIdx].usosGratis) {
+                    membresiasUsuario[membresiaUsadaGratisIdx].usosGratis = {};
+                }
+                const prev = membresiasUsuario[membresiaUsadaGratisIdx].usosGratis[servicioId] || 0;
+                membresiasUsuario[membresiaUsadaGratisIdx].usosGratis[servicioId] = prev + 1;
+                updateData.membresiasActivas = membresiasUsuario;
             }
             transaction.update(userRef, updateData);
+
 
             let estadoFinalReal = esAutoEntrega ? "Completado" : estadoFinal;
 
@@ -1500,10 +1538,10 @@ app.post('/cobrar-servicio', async (req, res) => {
 });
 
 // ==========================================
-// RUTA: COMPRA DE MEMBRESÍA VIP SEGURA
+// RUTA: COMPRA DE MEMBRESÍA VIP SEGURA (MÚLTIPLES PLANES)
 // ==========================================
 app.post('/comprar-vip', async (req, res) => {
-    const { uid, email } = req.body;
+    const { uid, email, membresiaId, membresiaIndex } = req.body;
     
     try {
         const db = admin.firestore();
@@ -1520,26 +1558,69 @@ app.post('/comprar-vip', async (req, res) => {
                 throw new Error("VIP no configurado");
             }
 
-            const configVIP = configDoc.data().lista[0];
+            const listaVIP = configDoc.data().lista;
+            let configVIP = null;
+            if (membresiaId) {
+                configVIP = listaVIP.find(m => m.id === membresiaId);
+            }
+            if (!configVIP && membresiaIndex !== undefined && listaVIP[membresiaIndex]) {
+                configVIP = listaVIP[membresiaIndex];
+            }
+            if (!configVIP) {
+                configVIP = listaVIP[0];
+            }
+
             const data = userDoc.data();
             const saldoActual = data.saldo || 0;
+            const costoVIP = parseFloat(configVIP.costo) || 0;
 
-            if (saldoActual < configVIP.costo) throw new Error("SALDO_INSUFICIENTE");
+            if (saldoActual < costoVIP) throw new Error("SALDO_INSUFICIENTE");
 
+                       let membresiasActivas = Array.isArray(data.membresiasActivas) ? [...data.membresiasActivas] : [];
+            // Compatibilidad automática si el usuario tenía el formato viejo
+            if (membresiasActivas.length === 0 && data.membresiaActiva && (data.membresiaVence === 'permanente' || Date.now() < data.membresiaVence)) {
+                membresiasActivas.push({
+                    id: data.membresiaId || null,
+                    nombre: data.membresiaNombre || 'VIP',
+                    vence: data.membresiaVence,
+                    usosGratis: data.usosGratisVIP || {}
+                });
+            }
+
+            const idxExistente = membresiasActivas.findIndex(m => m.id && configVIP.id && m.id === configVIP.id);
             let msVencimiento = 'permanente';
             if (configVIP.duracion !== 'permanente') {
                 let dias = parseInt(configVIP.duracion);
-                let fechaActual = (data.membresiaActiva && data.membresiaVence !== 'permanente' && data.membresiaVence > Date.now()) ? data.membresiaVence : Date.now();
-                msVencimiento = fechaActual + (dias * 24 * 60 * 60 * 1000);
+                let fechaBase = Date.now();
+                if (idxExistente !== -1 && membresiasActivas[idxExistente].vence !== 'permanente' && membresiasActivas[idxExistente].vence > Date.now()) {
+                    fechaBase = membresiasActivas[idxExistente].vence;
+                }
+                msVencimiento = fechaBase + (dias * 24 * 60 * 60 * 1000);
             }
 
-            // 1. Cobrar saldo y activar VIP en la base de datos
+            const nuevaEntrada = {
+                id: configVIP.id || ('vip_' + Date.now()),
+                nombre: configVIP.nombre || 'VIP',
+                vence: msVencimiento,
+                usosGratis: {}
+            };
+
+            if (idxExistente !== -1) {
+                membresiasActivas[idxExistente] = nuevaEntrada;
+            } else {
+                membresiasActivas.push(nuevaEntrada);
+            }
+
+            // 1. Cobrar saldo y guardar el arreglo completo de membresías activas
             t.update(userRef, {
-                saldo: saldoActual - configVIP.costo,
+                saldo: saldoActual - costoVIP,
                 membresiaActiva: true,
+                membresiaId: nuevaEntrada.id,
+                membresiaNombre: nuevaEntrada.nombre,
                 membresiaVence: msVencimiento,
-                usosGratisVIP: {} 
+                membresiasActivas: membresiasActivas
             });
+
 
             // 2. Registrar el ticket de la compra en el historial
             t.set(pedidoRef, {
@@ -1547,9 +1628,9 @@ app.post('/comprar-vip', async (req, res) => {
                 usuarioEmail: email,
                 usuarioId: uid,
                 userId: uid,
-                costo: configVIP.costo,
-                precio: configVIP.costo,
-                total: configVIP.costo,
+                costo: costoVIP,
+                precio: costoVIP,
+                total: costoVIP,
                 tipo: "FINANZAS",
                 ecosistema: "tramites",
                 fecha: new Date().toLocaleString('es-MX'),
@@ -1568,6 +1649,7 @@ app.post('/comprar-vip', async (req, res) => {
         }
     }
 });
+
 
 const PORT = process.env.PORT || 3000;
 app.listen(PORT, () => { console.log(`Servidor corriendo en el puerto ${PORT}`); });
