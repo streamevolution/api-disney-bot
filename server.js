@@ -1598,9 +1598,11 @@ app.post('/comprar-vip', async (req, res) => {
                 msVencimiento = fechaBase + (dias * 24 * 60 * 60 * 1000);
             }
 
+                        const ahoraCompra = Date.now();
             const nuevaEntrada = {
-                id: configVIP.id || ('vip_' + Date.now()),
+                id: configVIP.id || ('vip_' + ahoraCompra),
                 nombre: configVIP.nombre || 'VIP',
+                fechaCompra: ahoraCompra,
                 vence: msVencimiento,
                 usosGratis: {}
             };
@@ -1617,9 +1619,11 @@ app.post('/comprar-vip', async (req, res) => {
                 membresiaActiva: true,
                 membresiaId: nuevaEntrada.id,
                 membresiaNombre: nuevaEntrada.nombre,
+                membresiaCompra: ahoraCompra,
                 membresiaVence: msVencimiento,
                 membresiasActivas: membresiasActivas
             });
+
 
 
             // 2. Registrar el ticket de la compra en el historial
